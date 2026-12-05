@@ -97,9 +97,13 @@ const layerDryRunStore = Layer.effect(
   })
 ).pipe(Layer.provide(layerStore))
 
-const layerTraits = (options: { readonly model?: string | undefined; readonly dryRun?: boolean | undefined }) =>
+const layerTraits = (options: {
+  readonly provider?: TraitsConfig.DecisionProvider | undefined
+  readonly model?: string | undefined
+  readonly dryRun?: boolean | undefined
+}) =>
   (options.dryRun === true ? layerDryRunStore : layerStore).pipe(
-    Layer.provideMerge(TraitsConfig.layerWith({ model: options.model }))
+    Layer.provideMerge(TraitsConfig.layerWith({ provider: options.provider, model: options.model }))
   )
 
 const layerPlanning = layerStore.pipe(Layer.provideMerge(TraitsConfig.layerContext))
@@ -214,6 +218,18 @@ const threshold = (name: string, value: number) =>
     Flag.withDescription(`Probability threshold from 0 to 1. Defaults to ${value}.`)
   )
 
+const provider = Flag.Literals("provider", TraitsConfig.DecisionProvider.literals).pipe(
+  Flag.optional,
+  Flag.withDescription("Decision model provider: jev (default) or gemini. Overrides TRAITS_PROVIDER.")
+)
+
+const model = Flag.String("model").pipe(
+  Flag.optional,
+  Flag.withDescription(
+    `Decision model id passed to a function-form layerDecisionModel. Defaults to ${TraitsConfig.defaultModel} (or ${TraitsConfig.defaultGeminiModel} for --provider gemini).`
+  )
+)
+
 export const checkFlags = {
   target: Flag.Literals("target", Target.literals).pipe(
     Flag.optional,
@@ -245,12 +261,8 @@ export const checkFlags = {
     Flag.withDefault(false),
     Flag.withDescription("Print machine-readable JSON on stdout. Logs go to stderr.")
   ),
-  model: Flag.String("model").pipe(
-    Flag.optional,
-    Flag.withDescription(
-      `Decision model id passed to a function-form layerDecisionModel. Defaults to ${TraitsConfig.defaultModel}.`
-    )
-  ),
+  provider,
+  model,
   fixThreshold: threshold("fix-threshold", Verdict.defaultThresholds.fix),
   checkThreshold: threshold("check-threshold", Verdict.defaultThresholds.check),
   passThreshold: threshold("pass-threshold", Verdict.defaultThresholds.pass),
@@ -282,6 +294,7 @@ export interface CheckOptions {
   readonly circumstances: Option.Option<string>
   readonly dryRun: boolean
   readonly json: boolean
+  readonly provider: Option.Option<TraitsConfig.DecisionProvider>
   readonly model: Option.Option<string>
   readonly fixThreshold: number
   readonly checkThreshold: number
@@ -449,7 +462,12 @@ export const runCheck = Effect.fn("Cli.check")(function* (options: CheckOptions)
   yield* changeDirectory(options.path)
   if (options.dryRun) return yield* runPlan(options).pipe(Effect.provide(layerPlanning))
   return yield* runEvaluation(options).pipe(
-    Effect.provide(layerTraits({ model: Option.getOrUndefined(options.model) }))
+    Effect.provide(
+      layerTraits({
+        provider: Option.getOrUndefined(options.provider),
+        model: Option.getOrUndefined(options.model)
+      })
+    )
   )
 }, reportFailures)
 
@@ -458,17 +476,29 @@ export const deriveFlags = {
     Flag.withDefault(false),
     Flag.withDescription("Run validation, Jev checks, and the generation handshake, but never write to the store.")
   ),
+  provider,
+  model,
   verbose
 }
 
 export const runDerive = Effect.fn("Cli.derive")(function* (options: {
   readonly dryRun: boolean
+  readonly provider: Option.Option<TraitsConfig.DecisionProvider>
+  readonly model: Option.Option<string>
   readonly verbose: boolean
 }) {
   const stdio = yield* Stdio.Stdio
   const input = yield* pipe(stdio.stdin, Stream.decodeText(), Stream.mkString)
   const params = yield* S.decodeEffect(S.fromJsonString(DeriveTrait.parametersSchema))(input)
-  const outcome = yield* Derivation.derive(params).pipe(Effect.provide(layerTraits({ dryRun: options.dryRun })))
+  const outcome = yield* Derivation.derive(params).pipe(
+    Effect.provide(
+      layerTraits({
+        dryRun: options.dryRun,
+        provider: Option.getOrUndefined(options.provider),
+        model: Option.getOrUndefined(options.model)
+      })
+    )
+  )
   const encoded = yield* S.encodeEffect(Derivation.TraitDerivation)(outcome)
   yield* Console.log(JSON.stringify(options.dryRun ? { ...encoded, dryRun: true } : encoded))
 }, reportFailures)

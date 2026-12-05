@@ -226,6 +226,9 @@ it.effect(
     const model = yield* fixed.run(["check", "--include", "clean.ts", "--model", "other"])
     expect(model.exitCode).toBe(2)
     expect(model.stderr).toContain("--model other cannot apply")
+    const provider = yield* fixed.run(["check", "--include", "clean.ts", "--provider", "gemini"])
+    expect(provider.exitCode).toBe(2)
+    expect(provider.stderr).toContain("--provider gemini cannot apply")
   }, Effect.provide(NodeServices.layer)),
   { timeout: 60000 }
 )
@@ -471,6 +474,97 @@ it.effect(
         path: expect.stringMatching(new RegExp(`${cwd.split("/").pop()}/\\.agents/traits/indentation\\.md$`))
       }
     ])
+  }, Effect.provide(NodeServices.layer)),
+  { timeout: 60000 }
+)
+
+it.effect(
+  "switches between default jev and gemini via --provider, --model, and TRAITS_PROVIDER",
+  Effect.fn("test.CliProviderSwitch")(function* () {
+    const fs = yield* FileSystem.FileSystem
+    const path = yield* Path.Path
+    const { cwd, run } = yield* project(() => 'export default { excludes: ["stub-fetch.mjs", "capture.json"] }')
+    const capture = path.join(cwd, "capture.json")
+    const stub = path.join(cwd, "stub-fetch.mjs")
+    yield* fs.writeFileString(
+      stub,
+      [
+        'import { writeFileSync } from "node:fs"',
+        "globalThis.fetch = async (input, init = {}) => {",
+        "  const req = new Request(input, init)",
+        "  const url = req.url",
+        "  const headers = Object.fromEntries(req.headers.entries())",
+        "  const rawBody = await req.text()",
+        "  const body = rawBody ? JSON.parse(rawBody) : undefined",
+        `  writeFileSync(${JSON.stringify(capture)}, JSON.stringify({ url, headers, body }))`,
+        "  if (headers['x-goog-api-key'] === 'bad-gemini-key') {",
+        "    return new Response(JSON.stringify({ error: { code: 401, message: 'API key invalid' } }), { status: 401, headers: { 'content-type': 'application/json' } })",
+        "  }",
+        "  return new Response(JSON.stringify({",
+        "    answers: { indentation: { type: 'choice', choice: 'violation', probabilities: { compliant: 0, violation: 1, 'not-applicable': 0, inconclusive: 0 }, confidence: 1 } },",
+        "    usage: { total_input_tokens: 15, total_output_tokens: 0 }",
+        "  }), { status: 200, headers: { 'content-type': 'application/json' } })",
+        "}"
+      ].join("\n")
+    )
+    const { TYPESAFE_API_KEY: _t, GEMINI_API_KEY: _g, TRAITS_PROVIDER: _p, ...inherited } = process.env
+    const env = (extra: Readonly<Record<string, string>> = {}) => ({
+      ...Object.fromEntries(
+        Object.entries(inherited).filter((entry): entry is [string, string] => entry[1] !== undefined)
+      ),
+      NODE_OPTIONS: `--import=${stub}`,
+      ...extra
+    })
+
+    const defaultMissing = yield* run(["check", "--include", "bad.ts", "--json"], "", env())
+    expect(defaultMissing.exitCode).toBe(2)
+    expect(defaultMissing.stderr).toContain("TYPESAFE_API_KEY is not set")
+
+    const geminiMissing = yield* run(["check", "--include", "bad.ts", "--provider", "gemini", "--json"], "", env())
+    expect(geminiMissing.exitCode).toBe(2)
+    expect(geminiMissing.stderr).toContain("GEMINI_API_KEY is not set")
+
+    const geminiOk = yield* run(
+      ["check", "--include", "bad.ts", "--provider", "gemini", "--json"],
+      "",
+      env({ GEMINI_API_KEY: "gemini-test-key" })
+    )
+    expect(geminiOk.exitCode).toBe(1)
+    expect(JSON.parse(geminiOk.stdout).findings[0]?.assessment.verdict).toBe("fix")
+    const recorded = JSON.parse(yield* fs.readFileString(capture))
+    expect(recorded.url).toBe("https://generativelanguage.googleapis.com/v1beta/decisions")
+    expect(recorded.headers["x-goog-api-key"]).toBe("gemini-test-key")
+    expect(recorded.body.model).toBe("gemini-decision-1")
+
+    const byModelPrefix = yield* run(
+      ["check", "--include", "bad.ts", "--model", "gemini-decision-1", "--json"],
+      "",
+      env({ GEMINI_API_KEY: "gemini-test-key" })
+    )
+    expect(byModelPrefix.exitCode).toBe(1)
+
+    const envProvider = yield* run(
+      ["check", "--include", "bad.ts", "--json"],
+      "",
+      env({ TRAITS_PROVIDER: "gemini", GEMINI_API_KEY: "gemini-test-key" })
+    )
+    expect(envProvider.exitCode).toBe(1)
+
+    const envOverride = yield* run(
+      ["check", "--include", "bad.ts", "--provider", "jev", "--json"],
+      "",
+      env({ TRAITS_PROVIDER: "gemini", GEMINI_API_KEY: "gemini-test-key" })
+    )
+    expect(envOverride.exitCode).toBe(2)
+    expect(envOverride.stderr).toContain("TYPESAFE_API_KEY is not set")
+
+    const redacted = yield* run(
+      ["check", "--include", "bad.ts", "--provider", "gemini", "--json"],
+      "",
+      env({ GEMINI_API_KEY: "bad-gemini-key" })
+    )
+    expect(redacted.exitCode).toBe(2)
+    expect(redacted.stderr).not.toContain("bad-gemini-key")
   }, Effect.provide(NodeServices.layer)),
   { timeout: 60000 }
 )
